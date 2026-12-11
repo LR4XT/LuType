@@ -1,7 +1,7 @@
 import AppKit
 
 enum MarkdownFormatting: Int, CaseIterable {
-    case bold, emphasis, strike, code, link, image, quote, bullet, numbered, task, codeBlock, table
+    case bold, emphasis, strike, code, link, image, htmlEmbed, quote, bullet, numbered, task, codeBlock, table
     case heading1, heading2, heading3, heading4, heading5, heading6
 
     var title: String {
@@ -12,6 +12,7 @@ enum MarkdownFormatting: Int, CaseIterable {
         case .code: "行内代码"
         case .link: "链接"
         case .image: "图片"
+        case .htmlEmbed: "内嵌 HTML"
         case .quote: "引用"
         case .bullet: "无序列表"
         case .numbered: "有序列表"
@@ -43,10 +44,16 @@ enum MarkdownFormatting: Int, CaseIterable {
         case .code:
             let longest = selected.split(whereSeparator: { $0 != "`" }).map(\.count).max() ?? 0
             wrap(String(repeating: "`", count: longest + 1), selected: selected, range: selection, in: editor)
-        case .link, .image:
-            let label = selected.isEmpty ? (self == .image ? "图片描述" : "链接文字") : selected
-            let opening = self == .image ? "![" : "["
-            let destination = self == .image ? "image.png" : "https://"
+        case .link, .image, .htmlEmbed:
+            let placeholder: String
+            let destination: String
+            switch self {
+            case .image: (placeholder, destination) = ("图片描述", "image.png")
+            case .htmlEmbed: (placeholder, destination) = ("HTML 动画", "animation.html")
+            default: (placeholder, destination) = ("链接文字", "https://")
+            }
+            let label = selected.isEmpty ? placeholder : selected
+            let opening = self == .link ? "[" : "!["
             let prefix = opening + label + "]("
             replace(selection, with: prefix + destination + ")", selecting: NSRange(
                 location: prefix.utf16.count, length: destination.utf16.count

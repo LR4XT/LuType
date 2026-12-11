@@ -6,7 +6,8 @@ enum MarkdownPreview {
     }
 
     static func render(_ parsed: AttributedString, baseURL: URL? = nil,
-                       recordHeading: ((Int, Int) -> Void)? = nil) -> NSAttributedString {
+                       recordHeading: ((Int, Int) -> Void)? = nil,
+                       recordEmbed: ((MarkdownHTMLEmbed, Int) -> Void)? = nil) -> NSAttributedString {
         let output = NSMutableAttributedString(string: "")
         var previousBlock: Int?
         var previousRow: Int?
@@ -111,7 +112,19 @@ enum MarkdownPreview {
                 output.append(code)
                 continue
             }
-            if let image = run.imageURL, let attachment = localImage(image, relativeTo: baseURL) {
+            if let image = run.imageURL, let recordEmbed,
+               let embed = MarkdownHTMLEmbed(image, documentURL: baseURL) {
+                if output.length > 0, output.mutableString.character(at: output.length - 1) != 0x000A {
+                    output.append(NSAttributedString(string: "\n", attributes: attributes))
+                }
+                recordEmbed(embed, output.length)
+                let attachment = NSTextAttachment()
+                attachment.attachmentCell = NSTextAttachmentCell(imageCell: NSImage(
+                    size: NSSize(width: 1, height: MarkdownHTMLEmbed.height)
+                ))
+                output.append(NSAttributedString(attachment: attachment))
+                output.append(NSAttributedString(string: "\n", attributes: attributes))
+            } else if let image = run.imageURL, let attachment = localImage(image, relativeTo: baseURL) {
                 let visual = NSMutableAttributedString(attachment: attachment)
                 visual.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: visual.length))
                 output.append(visual)

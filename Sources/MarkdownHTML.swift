@@ -49,7 +49,12 @@ enum MarkdownHTML {
                 continue
             }
             var text = escape(sourceText)
-            if let image = run.imageURL, let url = allowedURL(image, baseURL: baseURL, image: true) {
+            if let image = run.imageURL,
+               let embed = MarkdownHTMLEmbed(image, documentURL: baseURL),
+               let frame = embed.frameHTML(title: sourceText == "\u{FFFC}" ? "" : sourceText) {
+                html += frame
+                continue
+            } else if let image = run.imageURL, let url = allowedURL(image, baseURL: baseURL, image: true) {
                 text = "<img src=\"\(escape(url))\" alt=\"\(sourceText == "\u{FFFC}" ? "" : text)\">"
             } else if let link = run.link, let url = allowedURL(link, baseURL: baseURL, image: false) {
                 text = "<a href=\"\(escape(url))\">\(text)</a>"
@@ -132,7 +137,7 @@ enum MarkdownHTML {
         }
     }
 
-    private static func escape(_ input: String) -> String {
+    static func escape(_ input: String) -> String {
         input.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")

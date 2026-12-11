@@ -12,6 +12,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         currentDocument?.windowControllers.first as? EditorWindowController
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        currentEditor?.saveWindowSize()
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         let app = NSApplication.shared
         EditorSettings.applyAppearance()
@@ -33,7 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         addItem("新建文稿", "newDocument:", key: "n", to: file, target: documents)
         addItem("打开…", "openDocument:", key: "o", to: file, target: documents)
         file.addItem(.separator())
-        addItem("关闭窗口", "performClose:", key: "w", to: file)
+        addItem("关闭标签页", "performClose:", key: "w", to: file)
         addItem("保存", NSStringFromSelector(#selector(saveCurrentDocument)), key: "s", to: file, target: self)
         let saveAs = addItem("另存为…", NSStringFromSelector(#selector(saveCurrentDocumentAs)),
                              key: "s", to: file, target: self)
@@ -102,6 +106,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         addItem("最小化", "performMiniaturize:", key: "m", to: windows)
         addItem("缩放", "performZoom:", to: windows)
         addItem("置于最前", "arrangeInFront:", to: windows)
+        windows.addItem(.separator())
+        let nextTab = addItem("下一个标签页", NSStringFromSelector(#selector(selectNextTab)),
+                              key: "\t", to: windows, target: self)
+        nextTab.keyEquivalentModifierMask = [.control]
+        let previousTab = addItem("上一个标签页", NSStringFromSelector(#selector(selectPreviousTab)),
+                                  key: "\t", to: windows, target: self)
+        previousTab.keyEquivalentModifierMask = [.control, .shift]
+        addItem("将标签页移到新窗口", NSStringFromSelector(#selector(detachTab)), to: windows, target: self)
         app.windowsMenu = windows
         app.mainMenu = menu
     }
@@ -181,7 +193,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         currentEditor?.toggleTypewriter()
     }
 
+    private var documentTabs: MarkdownDocumentController? {
+        NSDocumentController.shared as? MarkdownDocumentController
+    }
+
+    @objc private func selectNextTab() {
+        if let editor = currentEditor { documentTabs?.cycleTabs(from: editor, by: 1) }
+    }
+
+    @objc private func selectPreviousTab() {
+        if let editor = currentEditor { documentTabs?.cycleTabs(from: editor, by: -1) }
+    }
+
+    @objc private func detachTab() {
+        if let editor = currentEditor { documentTabs?.detachTab(from: editor) }
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if [#selector(selectNextTab), #selector(selectPreviousTab), #selector(detachTab)].contains(menuItem.action) {
+            guard let editor = currentEditor else { return false }
+            return documentTabs?.canDetachTab(from: editor) == true
+        }
         if menuItem.action == #selector(selectCodeLanguage) { return currentEditor?.canSelectCodeLanguage == true }
         if menuItem.action == #selector(copyCodeBlock) { return currentEditor?.canCopyCode == true }
         if menuItem.action == #selector(showSettings) { return true }
@@ -221,6 +253,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 }
 
 let app = NSApplication.shared
+NSWindow.allowsAutomaticWindowTabbing = false
+let documents = MarkdownDocumentController()
 let delegate = AppDelegate()
 app.setActivationPolicy(.regular)
 app.delegate = delegate

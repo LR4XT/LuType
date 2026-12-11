@@ -3,6 +3,19 @@ import AppKit
 enum EditorSettings {
     static let displayModes = ["源码", "并排", "预览", "即时"]
     static let appearances = ["跟随系统", "浅色", "深色"]
+    static let defaultWindowSize = NSSize(width: 744, height: 863)
+
+    static var windowSize: NSSize {
+        get {
+            guard let dimensions = UserDefaults.standard.array(forKey: "editorWindowSize") as? [Double],
+                  dimensions.count == 2,
+                  dimensions.allSatisfy({ $0.isFinite && $0 > 0 }) else { return defaultWindowSize }
+            return NSSize(width: dimensions[0], height: dimensions[1])
+        }
+        set {
+            UserDefaults.standard.set([Double(newValue.width), Double(newValue.height)], forKey: "editorWindowSize")
+        }
+    }
 
     static var defaultMode: Int {
         get {

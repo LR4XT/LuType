@@ -120,7 +120,7 @@ final class NavigationSidebar: NSViewController, NSOutlineViewDataSource, NSOutl
         view.addSubview(scroll)
         NSLayoutConstraint.activate([
             header.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            header.topAnchor.constraint(equalTo: view.topAnchor, constant: 28),
+            header.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             header.heightAnchor.constraint(equalToConstant: 24),
             header.leadingAnchor.constraint(greaterThanOrEqualTo: switchButton.trailingAnchor, constant: 3),
             header.trailingAnchor.constraint(lessThanOrEqualTo: searchButton.leadingAnchor, constant: -3),

@@ -2,6 +2,8 @@ import AppKit
 import ImageIO
 
 enum MarkdownImage {
+    static let maximumLocalFileSize = 20_000_000
+
     struct Reference {
         let range: NSRange
         let url: URL
@@ -77,8 +79,7 @@ enum MarkdownImage {
             let directory = documentURL.deletingLastPathComponent()
             for path in paths {
                 if path.count == 1, let filename = path.last, filename != ".", filename != ".." {
-                    let assets = documentURL.deletingPathExtension().lastPathComponent + ".assets"
-                    candidates.append(directory.appendingPathComponent(assets).appendingPathComponent(filename))
+                    candidates.append(MarkdownAsset.directory(for: documentURL).appendingPathComponent(filename))
                     candidates.append(directory.appendingPathComponent("assets").appendingPathComponent(filename))
                 } else if let assetFolder = path.lastIndex(where: { $0 == "assets" || $0.hasSuffix(".assets") }),
                           !path[assetFolder...].contains("..") {
@@ -91,7 +92,7 @@ enum MarkdownImage {
 
         return candidates.lazy.map { $0.standardizedFileURL }.first { url in
             guard let attributes = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { return false }
-            return attributes.isRegularFile == true && (attributes.fileSize ?? Int.max) <= 20_000_000
+            return attributes.isRegularFile == true && (attributes.fileSize ?? Int.max) <= maximumLocalFileSize
         }
     }
 

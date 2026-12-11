@@ -3,15 +3,46 @@ import AppKit
 final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTextStorageDelegate {
     private weak var markdownDocument: MarkdownDocument?
     private let source = MarkdownEditorView.makeScrollView()
-    private let preview = NSTextView.scrollableTextView()
+    private let preview = MarkdownEditorView.makeScrollView()
     private let split = EditorSplitController()
+    private let tabBar = EditorTabBar()
+    private var tabBarHeight: NSLayoutConstraint?
     private let divider = SidebarDivider()
+    private lazy var workspace = makeContent()
     private var sidebarConstraint: NSLayoutConstraint?
     private var sidebarGap: NSLayoutConstraint?
     private var fullWidthEditor: NSLayoutConstraint?
     private var sidebarWidth = EditorSettings.sidebarWidth
     private var sidebarVisible = true
     private let navigation = NavigationSidebar()
+    private final class EditorWindow: NSWindow {
+        var frameBeforeFullScreen: NSRect?
+        private(set) weak var selectedWorkspace: NSViewController?
+
+        func showWorkspace(_ workspace: NSViewController) {
+            guard let host = contentViewController, selectedWorkspace !== workspace else { return }
+            if workspace.parent !== host {
+                (workspace.view.window as? EditorWindow)?.removeWorkspace(workspace)
+                workspace.view.removeFromSuperview()
+                workspace.removeFromParent()
+                host.addChild(workspace)
+                workspace.view.frame = host.view.bounds
+                workspace.view.autoresizingMask = [.width, .height]
+                host.view.addSubview(workspace.view)
+            }
+            selectedWorkspace?.view.isHidden = true
+            selectedWorkspace = workspace
+            workspace.view.isHidden = false
+        }
+
+        func removeWorkspace(_ workspace: NSViewController) {
+            guard workspace.parent === contentViewController else { return }
+            if selectedWorkspace === workspace { selectedWorkspace = nil }
+            workspace.view.removeFromSuperview()
+            workspace.removeFromParent()
+        }
+    }
+
     private final class EditorSplitController: NSSplitViewController {
         override func splitView(_ splitView: NSSplitView, effectiveRect proposedEffectiveRect: NSRect,
                                 forDrawnRect drawnRect: NSRect, ofDividerAt dividerIndex: Int) -> NSRect {
@@ -62,6 +93,8 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
 
     private let inactiveBadge = WindowActivityBadge(title: "未激活 ×", target: nil, action: nil)
     private var hasShownWindow = false
+    private var afterFullScreenExit: (() -> Void)?
+    private weak var tabFirstResponder: NSView?
     private var dismissedInactiveBadge = false
     private(set) var displayMode = EditorSettings.defaultMode
     private var headings: [MarkdownHeading] = []
@@ -72,37 +105,35 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
     private var parsed = AttributedString()
     private var parsedSource = ""
     private var codeBlocks: [MarkdownCodeBlock] = []
-    private var imageDocumentURL: URL?
+    private var mediaDocumentURL: URL?
     private var styledLine: NSRange?
     private var wasStyled = false
     private(set) var focusEnabled = false
     private(set) var typewriterEnabled = false
     private var pendingPreview: DispatchWorkItem?
+    private var pendingAssets: [MarkdownAsset] = []
 
     private var sourceText: MarkdownEditorView { source.documentView as! MarkdownEditorView }
-    private var previewText: NSTextView { preview.documentView as! NSTextView }
+    private var previewText: MarkdownEditorView { preview.documentView as! MarkdownEditorView }
+    private var documentController: MarkdownDocumentController? {
+        NSDocumentController.shared as? MarkdownDocumentController
+    }
 
     init(document: MarkdownDocument) {
         markdownDocument = document
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 744, height: 863),
+        let window = EditorWindow(
+            contentRect: NSRect(origin: .zero, size: EditorSettings.defaultWindowSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         super.init(window: window)
-        shouldCascadeWindows = true
+        shouldCascadeWindows = false
         window.minSize = NSSize(width: 540, height: 320)
         window.tabbingMode = .disallowed
         window.titlebarSeparatorStyle = .none
-        window.titlebarAppearsTransparent = true
+        window.titlebarAppearsTransparent = false
         window.backgroundColor = EditorPalette.paper
-        if let screen = window.screen ?? NSScreen.main {
-            window.setContentSize(NSSize(width: min(744, screen.visibleFrame.width),
-                                         height: min(863, screen.visibleFrame.height)))
-        }
-        window.center()
-
         configureTextViews()
         navigation.documentDirectory = { [weak document] in document?.fileURL?.deletingLastPathComponent() }
         navigation.jumpToLine = { [weak self] in self?.jump(to: $0) }
@@ -118,16 +149,21 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
                 if let query { editor.revealSearchMatch(query) }
             }
         }
-        window.contentViewController = makeContent()
+        let host = NSViewController()
+        host.view = NSView()
+        window.contentViewController = host
+        window.showWorkspace(workspace)
         reloadDocument()
         setDisplayMode(displayMode)
+        if let screen = window.screen ?? NSScreen.main {
+            let preferred = EditorSettings.windowSize
+            let available = window.contentRect(forFrameRect: screen.visibleFrame).size
+            window.setContentSize(NSSize(width: min(preferred.width, available.width),
+                                         height: min(preferred.height, available.height)))
+        }
+        window.center()
         window.initialFirstResponder = displayMode == 2 ? previewText : sourceText
-        NotificationCenter.default.addObserver(self, selector: #selector(windowBecameActive),
-                                               name: NSWindow.didBecomeKeyNotification, object: window)
-        NotificationCenter.default.addObserver(self, selector: #selector(updateWindowActivity),
-                                               name: NSWindow.didResignKeyNotification, object: window)
-        NotificationCenter.default.addObserver(self, selector: #selector(restoreSidebarWidth),
-                                               name: NSWindow.didResizeNotification, object: window)
+        observeWindow(window)
         for scrollView in [source, preview] {
             scrollView.contentView.postsBoundsChangedNotifications = true
             NotificationCenter.default.addObserver(self, selector: #selector(updateOutlinePosition),
@@ -135,35 +171,148 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
         }
     }
 
+    private func observeWindow(_ window: NSWindow) {
+        NotificationCenter.default.addObserver(self, selector: #selector(windowBecameActive),
+                                               name: NSWindow.didBecomeKeyNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(updateWindowActivity),
+                                               name: NSWindow.didResignKeyNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(restoreSidebarWidth),
+                                               name: NSWindow.didResizeNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose(_:)),
+                                               name: NSWindow.willCloseNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(rememberSizeBeforeFullScreen),
+                                               name: NSWindow.willEnterFullScreenNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(clearSizeBeforeFullScreen),
+                                               name: NSWindow.didExitFullScreenNotification, object: window)
+    }
+
     required init?(coder: NSCoder) {
         fatalError("LuType builds document windows programmatically.")
     }
 
+    @objc func saveWindowSize() {
+        guard let window = window as? EditorWindow else { return }
+        EditorSettings.windowSize = window.contentRect(forFrameRect: window.frameBeforeFullScreen ?? window.frame).size
+    }
+
+    @objc private func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? EditorWindow else { return }
+        if window.isVisible || window.isMiniaturized { saveWindowSize() }
+        afterFullScreenExit = nil
+        (workspace.view.window as? EditorWindow)?.removeWorkspace(workspace)
+        documentController?.windowWillClose(self, frame: window.frameBeforeFullScreen ?? window.frame)
+    }
+
+    @objc private func rememberSizeBeforeFullScreen() {
+        if let window = window as? EditorWindow { window.frameBeforeFullScreen = window.frame }
+    }
+
+    @objc private func clearSizeBeforeFullScreen() {
+        (window as? EditorWindow)?.frameBeforeFullScreen = nil
+        let action = afterFullScreenExit
+        afterFullScreenExit = nil
+        if let action { DispatchQueue.main.async(execute: action) }
+    }
+
+    func leaveFullScreenIfNeeded(then action: @escaping () -> Void) -> Bool {
+        guard let window, window.styleMask.contains(.fullScreen) || afterFullScreenExit != nil else { return false }
+        let shouldExit = afterFullScreenExit == nil
+        afterFullScreenExit = action
+        if shouldExit { window.toggleFullScreen(nil) }
+        return true
+    }
+
     override func windowTitle(forDocumentDisplayName displayName: String) -> String {
-        let file = markdownDocument?.fileURL
-        let title = file?.lastPathComponent == displayName
-            ? (file?.deletingPathExtension().lastPathComponent ?? displayName)
-            : displayName
+        let title = documentTitle(displayName)
         return markdownDocument?.isDocumentEdited == true ? "\(title) — 已编辑" : title
     }
 
+    private func documentTitle(_ displayName: String) -> String {
+        let file = markdownDocument?.fileURL
+        return file?.lastPathComponent == displayName
+            ? (file?.deletingPathExtension().lastPathComponent ?? displayName)
+            : displayName
+    }
+
+    var tabDescriptor: EditorTabBar.Tab {
+        EditorTabBar.Tab(title: documentTitle(markdownDocument?.displayName ?? window?.title ?? "未命名"),
+                         edited: markdownDocument?.isDocumentEdited == true)
+    }
+
+    override func synchronizeWindowTitleWithDocumentName() {
+        super.synchronizeWindowTitleWithDocumentName()
+        documentController?.tabTitleChanged(self)
+    }
+
     override func showWindow(_ sender: Any?) {
-        super.showWindow(sender)
+        if let documentController { documentController.reveal(self) }
+        else { presentWindow() }
+    }
+
+    func presentWindow(bringForward: Bool = true) {
+        guard let window = window as? EditorWindow else { return }
+        let hadWorkspace = window.selectedWorkspace === workspace
+        window.showWorkspace(workspace)
+        if !hadWorkspace {
+            let responder = tabFirstResponder?.window === window ? tabFirstResponder : nil
+            window.initialFirstResponder = responder ?? (displayMode == 2 ? previewText : sourceText)
+            window.makeFirstResponder(window.initialFirstResponder)
+            for view in [sourceText, previewText] where !view.htmlRows.isEmpty { view.needsLayout = true }
+            super.synchronizeWindowTitleWithDocumentName()
+        }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        let wasVisible = window.isVisible
+        if !wasVisible {
+            super.showWindow(nil)
+        }
+        if !wasVisible || (bringForward && !window.isKeyWindow) {
+            window.makeKeyAndOrderFront(nil)
+        }
+        updateWindowActivity()
         guard !hasShownWindow else { return }
         hasShownWindow = true
-        window?.contentView?.layoutSubtreeIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
         restoreSidebarWidth()
         for scrollView in [source, preview] {
             let clip = scrollView.contentView
             clip.scroll(to: .zero)
             scrollView.reflectScrolledClipView(clip)
         }
-        updateWindowActivity()
+    }
+
+    func passVisibleWindow(to next: EditorWindowController) -> Bool {
+        guard afterFullScreenExit == nil, let visible = window as? EditorWindow,
+              let parked = next.window as? EditorWindow else { return false }
+        if let responder = visible.firstResponder as? NSView, responder.isDescendant(of: workspace.view) {
+            tabFirstResponder = responder
+        }
+        sourceText.preservesSyntaxOnResign = true
+        defer { sourceText.preservesSyntaxOnResign = false }
+        guard visible.makeFirstResponder(nil) else { return false }
+        visible.initialFirstResponder = nil
+        parked.initialFirstResponder = nil
+        // Keep each tab's editor and WebKit views mounted in the visible window.
+        // NSWindowController carries its content controller to any newly assigned window.
+        let visibleHost = visible.contentViewController
+        let parkedHost = parked.contentViewController
+        NotificationCenter.default.removeObserver(self, name: nil, object: visible)
+        NotificationCenter.default.removeObserver(next, name: nil, object: parked)
+        window = nil
+        next.window = nil
+        contentViewController = parkedHost
+        next.contentViewController = visibleHost
+        window = parked
+        next.window = visible
+        observeWindow(parked)
+        next.observeWindow(visible)
+        parked.isExcludedFromWindowsMenu = true
+        return true
     }
 
     func documentLocationChanged() {
         navigation.documentLocationChanged()
         refreshPreview()
+        documentController?.tabTitleChanged(self)
     }
 
     private func revealSearchMatch(_ query: String) {
@@ -210,7 +359,7 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
         sourceText.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
         sourceText.textColor = .labelColor
         sourceText.insertionPointColor = .labelColor
-        sourceText.textContainerInset = NSSize(width: 30, height: 73)
+        sourceText.textContainerInset = NSSize(width: 30, height: 45)
         sourceText.textContainer?.lineFragmentPadding = 0
         sourceText.backgroundColor = EditorPalette.paper
         sourceText.linkTextAttributes = [.foregroundColor: EditorPalette.link,
@@ -230,14 +379,21 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
         sourceText.delegate = self
         sourceText.textStorage?.delegate = self
         sourceText.layoutManager?.delegate = inlineDisplay
+        sourceText.htmlRowSpacing = MarkdownHTMLEmbed.spacing
 
         previewText.isEditable = false
         previewText.isSelectable = true
-        previewText.textContainerInset = NSSize(width: 30, height: 73)
+        previewText.textContainerInset = NSSize(width: 30, height: 45)
         previewText.textContainer?.lineFragmentPadding = 0
         previewText.backgroundColor = EditorPalette.paper
+        for view in [sourceText, previewText] {
+            view.pasteAssets = { [weak self] pasteboard in
+                self?.pasteAssets(from: pasteboard) ?? false
+            }
+        }
         for scrollView in [source, preview] {
             scrollView.automaticallyAdjustsContentInsets = false
+            scrollView.contentView.clipsToBounds = true
             scrollView.scrollerStyle = .overlay
             scrollView.autohidesScrollers = true
             scrollView.backgroundColor = EditorPalette.paper
@@ -265,7 +421,8 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
 
         let sidebar = navigation.view
         let splitView = split.view
-        for pane in [sidebar, splitView, divider] {
+        splitView.clipsToBounds = true
+        for pane in [sidebar, splitView, divider, tabBar] {
             pane.translatesAutoresizingMaskIntoConstraints = false
             root.view.addSubview(pane)
         }
@@ -274,6 +431,26 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
         let bodyLeading = splitView.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 1)
         sidebarGap = bodyLeading
         fullWidthEditor = splitView.leadingAnchor.constraint(equalTo: root.view.leadingAnchor)
+        let tabBarHeight = tabBar.heightAnchor.constraint(equalToConstant: 0)
+        self.tabBarHeight = tabBarHeight
+        tabBar.isHidden = true
+        tabBar.onSelect = { [weak self] index in
+            guard let self else { return }
+            self.documentController?.selectTab(index, from: self)
+        }
+        tabBar.onClose = { [weak self] index in
+            guard let self else { return }
+            self.documentController?.closeTab(index, from: self)
+        }
+        tabBar.onDetach = { [weak self] index, point in
+            guard let self else { return }
+            self.documentController?.detachTab(index, from: self, at: point)
+        }
+        tabBar.onReorder = { [weak self] index, destination in
+            guard let self else { return }
+            self.documentController?.reorderTab(index, to: destination, from: self)
+        }
+        tabBar.onNewTab = { NSDocumentController.shared.newDocument(nil) }
         divider.setAccessibilityElement(true)
         divider.setAccessibilityRole(.splitter)
         divider.setAccessibilityLabel("调整侧栏宽度")
@@ -298,7 +475,11 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
         inactiveBadge.translatesAutoresizingMaskIntoConstraints = false
         root.view.addSubview(inactiveBadge)
         NSLayoutConstraint.activate([
-            splitView.topAnchor.constraint(equalTo: root.view.topAnchor),
+            tabBar.topAnchor.constraint(equalTo: root.view.safeAreaLayoutGuide.topAnchor),
+            tabBar.leadingAnchor.constraint(equalTo: splitView.leadingAnchor),
+            tabBar.trailingAnchor.constraint(equalTo: splitView.trailingAnchor),
+            tabBarHeight,
+            splitView.topAnchor.constraint(equalTo: tabBar.bottomAnchor),
             bodyLeading,
             sidebarWidthConstraint,
             sidebar.leadingAnchor.constraint(equalTo: root.view.leadingAnchor),
@@ -317,6 +498,29 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
         ])
 
         return root
+    }
+
+    func showTabs(_ tabs: [EditorTabBar.Tab], selected: Int) {
+        let hidden = tabs.count <= 1
+        if tabBar.isHidden != hidden {
+            tabBar.isHidden = hidden
+            tabBarHeight?.constant = hidden ? 0 : EditorTabBar.height
+            let inset = NSSize(width: 30, height: hidden ? 45 : 22)
+            sourceText.textContainerInset = inset
+            previewText.textContainerInset = inset
+        }
+        if !hidden { tabBar.update(tabs, selected: selected) }
+    }
+
+    func matchSidebar(of editor: EditorWindowController) {
+        guard sidebarWidth != editor.sidebarWidth || sidebarVisible != editor.sidebarVisible else { return }
+        sidebarWidth = editor.sidebarWidth
+        setSidebarVisible(editor.sidebarVisible)
+        restoreSidebarWidth()
+    }
+
+    func matchTabBarScroll(of editor: EditorWindowController) {
+        tabBar.inheritScrollPosition(from: editor.tabBar)
     }
 
     @objc func toggleNavigation() {
@@ -426,6 +630,42 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
         formatting.apply(to: sourceText)
     }
 
+    private func pasteAssets(from pasteboard: NSPasteboard) -> Bool {
+        guard let document = markdownDocument, MarkdownAsset.canRead(pasteboard) else { return false }
+        do {
+            let assets = try MarkdownAsset.read(from: pasteboard)
+            guard !assets.isEmpty else { return false }
+            if let url = document.fileURL, !document.isDraft {
+                insertAssets(assets, for: url)
+            } else if pendingAssets.isEmpty {
+                pendingAssets = assets
+                document.runModalSavePanel(for: .saveAsOperation, delegate: self,
+                                           didSave: #selector(didSaveForAssetPaste(_:saved:context:)), contextInfo: nil)
+            }
+        } catch {
+            document.presentError(error)
+        }
+        return true
+    }
+
+    @objc private func didSaveForAssetPaste(_ document: NSDocument, saved: Bool, context: UnsafeMutableRawPointer?) {
+        let assets = pendingAssets
+        pendingAssets = []
+        if saved, let url = document.fileURL, !assets.isEmpty { insertAssets(assets, for: url) }
+    }
+
+    private func insertAssets(_ assets: [MarkdownAsset], for documentURL: URL) {
+        do {
+            let references = try MarkdownAsset.write(assets, for: documentURL)
+            if displayMode == 2 { setDisplayMode(3) }
+            window?.makeFirstResponder(sourceText)
+            sourceText.insertAssetReferences(references)
+            refreshPreview()
+        } catch {
+            markdownDocument?.presentError(error)
+        }
+    }
+
     func showFindBar(_ action: NSTextFinder.Action) {
         if displayMode == 2 {
             setDisplayMode(3)
@@ -493,8 +733,9 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
     var characterCount: Int { parsed.characters.count }
 
     @objc private func windowBecameActive() {
+        documentController?.windowBecameActive(self)
         updateWindowActivity()
-        if inlineDisplay.reloadImages(documentURL: markdownDocument?.fileURL) {
+        if inlineDisplay.reloadMedia(documentURL: markdownDocument?.fileURL) {
             refreshPreview()
         }
     }
@@ -570,6 +811,7 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
     }
 
     @objc private func updateOutlinePosition() {
+        for view in [sourceText, previewText] where !view.htmlRows.isEmpty { view.needsLayout = true }
         guard !isJumping, !headings.isEmpty else { return }
         let view: NSTextView = displayMode == 2 ? previewText : sourceText
         guard let layout = view.layoutManager, let container = view.textContainer,
@@ -602,12 +844,12 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
         pendingPreview = nil
         let markdown = markdownDocument?.markdown ?? ""
         let documentURL = markdownDocument?.fileURL
-        if markdown != parsedSource || documentURL != imageDocumentURL {
+        if markdown != parsedSource || documentURL != mediaDocumentURL {
             parsed = MarkdownAnalysis.parse(markdown)
-            inlineDisplay.prepareImages(source: markdown, parsed: parsed, documentURL: documentURL)
+            inlineDisplay.prepareMedia(source: markdown, parsed: parsed, documentURL: documentURL)
             codeBlocks = MarkdownCodeBlock.blocks(in: markdown, parsed: parsed)
             parsedSource = markdown
-            imageDocumentURL = documentURL
+            mediaDocumentURL = documentURL
         }
         headings = MarkdownAnalysis.headings(in: parsed)
         sourceHeadingOffsets = [:]
@@ -627,10 +869,14 @@ final class EditorWindowController: NSWindowController, NSTextViewDelegate, NSTe
         guard !split.splitViewItems[1].isCollapsed else { return }
         let offset = preview.contentView.bounds.origin
         previewHeadingOffsets = [:]
-        let rendered = MarkdownPreview.render(parsed, baseURL: markdownDocument?.fileURL) { line, offset in
+        var htmlRows: [Int: [MarkdownHTMLEmbed]] = [:]
+        let rendered = MarkdownPreview.render(parsed, baseURL: documentURL) { line, offset in
             self.previewHeadingOffsets[line] = offset
+        } recordEmbed: { embed, offset in
+            htmlRows[offset] = [embed]
         }
         previewText.textStorage?.setAttributedString(rendered)
+        previewText.htmlRows = htmlRows
         if let container = previewText.textContainer {
             previewText.layoutManager?.ensureLayout(for: container)
         }

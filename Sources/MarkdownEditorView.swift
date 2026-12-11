@@ -57,10 +57,20 @@ final class MarkdownEditorView: NSTextView {
 
     var codeBlocks: [MarkdownCodeBlock] = [] { didSet { needsDisplay = true } }
     var codeAction: ((MarkdownCodeBlock, Bool, NSPoint) -> Void)?
+    var pasteAssets: ((NSPasteboard) -> Bool)?
 
     var decorations: [Decoration] = [] { didSet { needsDisplay = true } }
+    var htmlRows: [Int: [MarkdownHTMLEmbed]] = [:] { didSet { needsLayout = true } }
+    var htmlRowSpacing: CGFloat = 0
+    private struct HTMLViewID: Hashable {
+        let embed: MarkdownHTMLEmbed
+        let occurrence: Int
+    }
+    private var htmlViews: [HTMLViewID: MarkdownHTMLView] = [:]
+    private var positioningHTML = false
     var syntaxVisibilityDidChange: (() -> Void)?
     private(set) var revealsSyntax = false
+    var preservesSyntaxOnResign = false
 
     static func makeScrollView() -> NSScrollView {
         let scroll = NSScrollView()
@@ -81,6 +91,10 @@ final class MarkdownEditorView: NSTextView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isEditable else {
+            super.mouseDown(with: event)
+            return
+        }
         let point = convert(event.locationInWindow, from: nil)
         for block in visibleCodeBlocks(in: NSRect(origin: point, size: NSSize(width: 1, height: 1))) {
             guard let header = codeHeader(for: block), header.contains(point) else { continue }
@@ -113,6 +127,23 @@ final class MarkdownEditorView: NSTextView {
         super.keyDown(with: event)
     }
 
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(paste(_:)), pasteAssets != nil, MarkdownAsset.canRead(.general) {
+            return true
+        }
+        return super.validateUserInterfaceItem(item)
+    }
+
+    override func paste(_ sender: Any?) {
+        if pasteAssets?(.general) == true { return }
+        super.paste(sender)
+    }
+
+    func insertAssetReferences(_ references: String) {
+        insertText(references, replacementRange: selectedRange())
+        setSyntaxVisible(false)
+    }
+
     override func didChangeText() {
         super.didChangeText()
         setSyntaxVisible(true)
@@ -120,7 +151,7 @@ final class MarkdownEditorView: NSTextView {
 
     override func resignFirstResponder() -> Bool {
         guard super.resignFirstResponder() else { return false }
-        setSyntaxVisible(false)
+        if !preservesSyntaxOnResign { setSyntaxVisible(false) }
         return true
     }
 
@@ -150,6 +181,51 @@ final class MarkdownEditorView: NSTextView {
         let characters = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
         let length = (string as NSString).length
         return codeBlocks.filter { NSMaxRange($0.range) <= length && NSIntersectionRange($0.range, characters).length > 0 }
+    }
+
+    override func layout() {
+        super.layout()
+        guard !positioningHTML, !htmlRows.isEmpty || !htmlViews.isEmpty, let layout = layoutManager else { return }
+        positioningHTML = true
+        defer { positioningHTML = false }
+        var occurrences: [MarkdownHTMLEmbed: Int] = [:]
+        var used: Set<HTMLViewID> = []
+        let length = (string as NSString).length
+        let origin = textContainerOrigin
+        let visible = visibleRect
+        let rowHeight = MarkdownHTMLEmbed.height + htmlRowSpacing
+        for (anchor, embeds) in htmlRows.sorted(by: { $0.key < $1.key }) where anchor < length {
+            layout.ensureLayout(forCharacterRange: NSRange(location: anchor, length: 1))
+            let glyph = layout.glyphIndexForCharacter(at: anchor)
+            guard glyph < layout.numberOfGlyphs else { continue }
+            let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            var y = origin.y + line.maxY - rowHeight * CGFloat(embeds.count)
+            for embed in embeds {
+                let occurrence = occurrences[embed, default: 0]
+                occurrences[embed] = occurrence + 1
+                let id = HTMLViewID(embed: embed, occurrence: occurrence)
+                used.insert(id)
+                let frame = NSRect(x: origin.x + line.minX, y: y, width: line.width,
+                                   height: MarkdownHTMLEmbed.height)
+                y += rowHeight
+                guard !frame.isEmpty, frame.intersects(visible) else {
+                    htmlViews[id]?.isHidden = true
+                    continue
+                }
+                if let webView = htmlViews[id] {
+                    webView.frame = frame
+                    webView.isHidden = false
+                } else {
+                    let webView = MarkdownHTMLView(embed: embed)
+                    webView.frame = frame
+                    htmlViews[id] = webView
+                    addSubview(webView)
+                }
+            }
+        }
+        for id in Set(htmlViews.keys).subtracting(used) {
+            htmlViews.removeValue(forKey: id)?.removeFromSuperview()
+        }
     }
 
     private func codeRect(for range: NSRange) -> NSRect? {
@@ -222,7 +298,9 @@ final class MarkdownEditorView: NSTextView {
             case let .imageRow(row):
                 let line = layout.lineFragmentRect(forGlyphAt: NSMaxRange(glyphs) - 1, effectiveRange: nil)
                 let width = line.width
-                var y = origin.y + line.maxY - row.height(maximumWidth: width)
+                let htmlHeight = CGFloat(htmlRows[NSMaxRange(row.range) - 1]?.count ?? 0) *
+                    (MarkdownHTMLEmbed.height + htmlRowSpacing)
+                var y = origin.y + line.maxY - row.height(maximumWidth: width) - htmlHeight
                 for image in row.images {
                     let size = MarkdownImage.displaySize(of: image, maximumWidth: width)
                     image.draw(in: NSRect(origin: NSPoint(x: origin.x + line.minX, y: y), size: size),

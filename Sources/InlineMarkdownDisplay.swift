@@ -6,20 +6,27 @@ final class InlineMarkdownDisplay: NSObject, NSLayoutManagerDelegate {
     private var imageRows: [Int: MarkdownEditorView.ImageRow] = [:]
     private var imageReferences: [MarkdownImage.Reference] = []
     private var images: [(range: NSRange, image: NSImage)] = []
+    private var embeds: [(range: NSRange, embed: MarkdownHTMLEmbed)] = []
+    private var htmlRows: [Int: [MarkdownHTMLEmbed]] = [:]
 
-    func prepareImages(source: String, parsed: AttributedString, documentURL: URL?) {
+    func prepareMedia(source: String, parsed: AttributedString, documentURL: URL?) {
         imageReferences = MarkdownImage.references(in: source, parsed: parsed)
-        reloadImages(documentURL: documentURL)
+        reloadMedia(documentURL: documentURL)
     }
 
     @discardableResult
-    func reloadImages(documentURL: URL?) -> Bool {
+    func reloadMedia(documentURL: URL?) -> Bool {
         let updated = imageReferences.compactMap { reference in
             MarkdownImage.load(reference.url, documentURL: documentURL).map { (range: reference.range, image: $0) }
         }
-        guard !images.elementsEqual(updated, by: { $0.range == $1.range && $0.image === $1.image }) else { return false }
+        let updatedEmbeds = imageReferences.compactMap { reference in
+            MarkdownHTMLEmbed(reference.url, documentURL: documentURL).map { (range: reference.range, embed: $0) }
+        }
+        let changed = !images.elementsEqual(updated, by: { $0.range == $1.range && $0.image === $1.image }) ||
+            !embeds.elementsEqual(updatedEmbeds, by: { $0.range == $1.range && $0.embed == $1.embed })
         images = updated
-        return true
+        embeds = updatedEmbeds
+        return changed
     }
 
     private static let headingSizes: [CGFloat] = [37, 28, 23, 20, 18, 16]
@@ -48,6 +55,8 @@ final class InlineMarkdownDisplay: NSObject, NSLayoutManagerDelegate {
         guard length > 0 else {
             hiddenCharacters = []
             imageRows = [:]
+            htmlRows = [:]
+            view.htmlRows = [:]
             view.decorations = []
             view.codeBlocks = []
             return
@@ -56,6 +65,7 @@ final class InlineMarkdownDisplay: NSObject, NSLayoutManagerDelegate {
         var decorations: [MarkdownEditorView.Decoration] = []
         view.codeBlocks = enabled ? codeBlocks : []
         imageRows = [:]
+        htmlRows = [:]
         storage.beginEditing()
         storage.setAttributes(base, range: all)
         if enabled {
@@ -216,6 +226,11 @@ final class InlineMarkdownDisplay: NSObject, NSLayoutManagerDelegate {
                 decorations.append(.init(range: row.range, kind: .imageRow(row)))
             }
 
+            for (range, embed) in embeds {
+                let line = source.lineRange(for: range)
+                htmlRows[NSMaxRange(line) - 1, default: []].append(embed)
+            }
+
             for block in codeBlocks {
                 codeText.insert(integersIn: block.range.location..<NSMaxRange(block.range))
                 storage.setAttributes([.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
@@ -270,6 +285,7 @@ final class InlineMarkdownDisplay: NSObject, NSLayoutManagerDelegate {
         hiddenCharacters = nextHidden
         storage.endEditing()
         view.decorations = decorations
+        view.htmlRows = htmlRows
         layout.invalidateGlyphs(forCharacterRange: all, changeInLength: 0, actualCharacterRange: nil)
     }
 
@@ -296,9 +312,13 @@ final class InlineMarkdownDisplay: NSObject, NSLayoutManagerDelegate {
                        lineFragmentUsedRect: UnsafeMutablePointer<NSRect>,
                        baselineOffset: UnsafeMutablePointer<CGFloat>, in textContainer: NSTextContainer,
                        forGlyphRange glyphRange: NSRange) -> Bool {
-        guard !imageRows.isEmpty, glyphRange.length > 0,
-              let row = imageRows[layoutManager.characterIndexForGlyph(at: NSMaxRange(glyphRange) - 1)] else { return false }
-        let height = row.height(maximumWidth: lineFragmentRect.pointee.width)
+        guard (!imageRows.isEmpty || !htmlRows.isEmpty), glyphRange.length > 0 else { return false }
+        let characters = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+        let anchor = NSMaxRange(characters) - 1
+        let imageHeight = imageRows[anchor]?.height(maximumWidth: lineFragmentRect.pointee.width) ?? 0
+        let htmlHeight = CGFloat(htmlRows[anchor]?.count ?? 0) * (MarkdownHTMLEmbed.height + MarkdownHTMLEmbed.spacing)
+        let height = imageHeight + htmlHeight
+        guard height > 0 else { return false }
         lineFragmentRect.pointee.size.height += height
         lineFragmentUsedRect.pointee.size.height += height
         return true
